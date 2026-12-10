@@ -1,0 +1,23 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: make build
+      - name: Verify
+        run: |
+          lipo -info build/Zzz.app/Contents/MacOS/Zzz
+          codesign --verify --strict --verbose=2 build/Zzz.app
+          plutil -lint build/Zzz.app/Contents/Info.plist
+      - name: Demo renders
+        run: |
+          make demo-svg
+          git diff --exit-code docs/demo.svg || (echo "docs/demo.svg is stale: run make demo-svg" && exit 1)

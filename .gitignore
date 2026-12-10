@@ -1,0 +1,4 @@
+build/
+scratch/
+.playwright-mcp/
+.DS_Store

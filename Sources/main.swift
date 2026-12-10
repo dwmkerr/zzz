@@ -1,0 +1,707 @@
+import AppKit
+import IOKit.ps
+import IOKit.pwr_mgt
+import ServiceManagement
+
+// MARK: - Idle-sleep prevention (same mechanism as caffeinate / KeepingYouAwake)
+
+final class AwakeController {
+    private var systemAssertion: IOPMAssertionID = 0
+    private var displayAssertion: IOPMAssertionID = 0
+    private var timer: Timer?
+    private(set) var endDate: Date?
+    private(set) var selectedHours: Int?  // nil = off, 0 = never sleep
+    var onExpire: (() -> Void)?
+
+    var isActive: Bool { systemAssertion != 0 }
+
+    func start(hours: Int) {
+        stop()
+        let reason = "Zzz: keep awake" as CFString
+        IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
+                                    IOPMAssertionLevel(kIOPMAssertionLevelOn), reason, &systemAssertion)
+        IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+                                    IOPMAssertionLevel(kIOPMAssertionLevelOn), reason, &displayAssertion)
+        selectedHours = hours
+        if hours > 0 {
+            let duration = TimeInterval(hours * 3600)
+            endDate = Date().addingTimeInterval(duration)
+            timer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
+                self?.stop()
+                self?.onExpire?()
+            }
+        }
+    }
+
+    func stop() {
+        if systemAssertion != 0 { IOPMAssertionRelease(systemAssertion); systemAssertion = 0 }
+        if displayAssertion != 0 { IOPMAssertionRelease(displayAssertion); displayAssertion = 0 }
+        timer?.invalidate()
+        timer = nil
+        endDate = nil
+        selectedHours = nil
+    }
+}
+
+// MARK: - System sleep settings via pmset
+
+enum PowerSettings {
+    // IOPMAssertions cannot stop clamshell sleep; only the SleepDisabled flag can,
+    // so lid behaviour is read and written through pmset.
+    struct Snapshot {
+        var sleepDisabled = false
+        var idleSleepMinutes = 0  // 0 = never
+        var canSetWithoutPassword = false
+    }
+
+    static func read() -> Snapshot {
+        var snap = Snapshot()
+        for line in run("/usr/bin/pmset", ["-g"]).output.split(separator: "\n") {
+            let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+            guard parts.count >= 2 else { continue }
+            if parts[0] == "SleepDisabled" { snap.sleepDisabled = parts[1] == "1" }
+            if parts[0] == "sleep" { snap.idleSleepMinutes = Int(parts[1]) ?? 0 }
+        }
+        snap.canSetWithoutPassword = canSetWithoutPassword
+        return snap
+    }
+
+    /// True when a sudoers rule lets us change the flag without prompting.
+    static var canSetWithoutPassword: Bool {
+        run("/usr/bin/sudo", ["-n", "/usr/bin/pmset", "-a", "disablesleep", "0"], dryRun: true).status == 0
+    }
+
+    /// `prompt: false` is used when the lid may be closed, where a password dialog would just hang.
+    @discardableResult
+    static func setSleepDisabled(_ disabled: Bool, prompt: Bool = true) -> Bool {
+        let value = disabled ? "1" : "0"
+        if run("/usr/bin/sudo", ["-n", "/usr/bin/pmset", "-a", "disablesleep", value]).status == 0 {
+            return true
+        }
+        guard prompt else { return false }
+        var error: NSDictionary?
+        NSAppleScript(source: "do shell script \"/usr/bin/pmset -a disablesleep \(value)\" with administrator privileges")?
+            .executeAndReturnError(&error)
+        return error == nil
+    }
+
+    static func sleepNow() {
+        _ = run("/usr/bin/pmset", ["sleepnow"])
+    }
+
+    private static func run(_ path: String, _ args: [String], dryRun: Bool = false) -> (status: Int32, output: String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        // `sudo -l <cmd>` checks permission without running the command.
+        p.arguments = dryRun ? [args[0], "-l"] + args.dropFirst() : args
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return (-1, "") }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return (p.terminationStatus, String(decoding: data, as: UTF8.self))
+    }
+}
+
+// MARK: - Temperature (private IOHID sensor API; no public API exposes °C on Apple Silicon)
+
+@_silgen_name("IOHIDEventSystemClientCreate")
+private func IOHIDEventSystemClientCreate(_ allocator: CFAllocator?) -> Unmanaged<AnyObject>?
+@_silgen_name("IOHIDEventSystemClientSetMatching")
+private func IOHIDEventSystemClientSetMatching(_ client: AnyObject, _ matching: CFDictionary) -> Int32
+@_silgen_name("IOHIDEventSystemClientCopyServices")
+private func IOHIDEventSystemClientCopyServices(_ client: AnyObject) -> Unmanaged<CFArray>?
+@_silgen_name("IOHIDServiceClientCopyProperty")
+private func IOHIDServiceClientCopyProperty(_ service: AnyObject, _ key: CFString) -> Unmanaged<AnyObject>?
+@_silgen_name("IOHIDServiceClientCopyEvent")
+private func IOHIDServiceClientCopyEvent(_ service: AnyObject, _ type: Int64, _ a: Int32, _ b: Int64) -> Unmanaged<AnyObject>?
+@_silgen_name("IOHIDEventGetFloatValue")
+private func IOHIDEventGetFloatValue(_ event: AnyObject, _ field: Int32) -> Double
+
+final class Thermometer {
+    struct Reading {
+        var soc: Double?
+        var battery: Double?
+        var state: ProcessInfo.ThermalState
+
+        // Thresholds where a Mac shut in a bag is worth worrying about.
+        var isHot: Bool {
+            state.rawValue >= ProcessInfo.ThermalState.serious.rawValue
+                || (soc ?? 0) >= 85 || (battery ?? 0) >= 40
+        }
+    }
+
+    private static let temperatureEvent: Int64 = 15
+    private let client: AnyObject?
+
+    init() {
+        client = IOHIDEventSystemClientCreate(kCFAllocatorDefault)?.takeRetainedValue()
+        if let client {
+            // Apple vendor page 0xff00, usage 5 = temperature sensors.
+            _ = IOHIDEventSystemClientSetMatching(client, ["PrimaryUsagePage": 0xff00, "PrimaryUsage": 5] as CFDictionary)
+        }
+    }
+
+    func read() -> Reading {
+        var reading = Reading(soc: nil, battery: nil, state: ProcessInfo.processInfo.thermalState)
+        guard let client,
+              let services = IOHIDEventSystemClientCopyServices(client)?.takeRetainedValue() as? [AnyObject]
+        else { return reading }
+        for service in services {
+            guard let name = IOHIDServiceClientCopyProperty(service, "Product" as CFString)?.takeRetainedValue() as? String,
+                  let event = IOHIDServiceClientCopyEvent(service, Self.temperatureEvent, 0, 0)?.takeRetainedValue()
+            else { continue }
+            let value = IOHIDEventGetFloatValue(event, Int32(Self.temperatureEvent << 16))
+            guard value > 0, value < 150 else { continue }
+            // "tdie" sensors sit on the SoC die; the hottest one is what throttles.
+            if name.contains("tdie") { reading.soc = max(reading.soc ?? 0, value) }
+            if name.contains("battery") { reading.battery = max(reading.battery ?? 0, value) }
+        }
+        return reading
+    }
+}
+
+// MARK: - Battery
+
+enum Battery {
+    struct Reading {
+        var percent: Int
+        var onBattery: Bool
+    }
+
+    static func read() -> Reading? {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef]
+        else { return nil }
+        for source in list {
+            guard let desc = IOPSGetPowerSourceDescription(info, source)?.takeUnretainedValue() as? [String: Any],
+                  desc[kIOPSTypeKey] as? String == kIOPSInternalBatteryType,
+                  let current = desc[kIOPSCurrentCapacityKey] as? Int,
+                  let max = desc[kIOPSMaxCapacityKey] as? Int, max > 0
+            else { continue }
+            let state = desc[kIOPSPowerSourceStateKey] as? String
+            return Reading(percent: current * 100 / max, onBattery: state == kIOPSBatteryPowerValue)
+        }
+        return nil
+    }
+}
+
+// MARK: - Event log
+
+enum EventLog {
+    static let url: URL = {
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Zzz")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("zzz.log")
+    }()
+
+    private static let maxBytes = 1_000_000
+    private static let formatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return f
+    }()
+
+    static func write(_ message: String) {
+        let line = "\(formatter.string(from: Date()))  \(message)\n"
+        guard let data = line.data(using: .utf8) else { return }
+        if let handle = try? FileHandle(forWritingTo: url) {
+            defer { try? handle.close() }
+            let size = (try? handle.seekToEnd()) ?? 0
+            if size > maxBytes { trim() }
+            try? handle.write(contentsOf: data)
+        } else {
+            try? data.write(to: url)
+        }
+    }
+
+    // Keep the newest half so the file never grows without bound.
+    private static func trim() {
+        guard let data = try? Data(contentsOf: url) else { return }
+        try? data.suffix(maxBytes / 2).write(to: url)
+    }
+}
+
+// MARK: - Lid state
+
+enum Lid {
+    static func isClosed() -> Bool? {
+        let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard root != 0 else { return nil }
+        defer { IOObjectRelease(root) }
+        let value = IORegistryEntryCreateCFProperty(root, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)
+        return value?.takeRetainedValue() as? Bool
+    }
+}
+
+// MARK: - Status header (custom view: macOS greys out disabled items and hides item images)
+
+final class StatusHeaderView: NSView {
+    // Where macOS starts menu item titles, measured from a screenshot of this macOS's menus;
+    // the big icon hangs in the checkmark gutter so the text lines up with the items below.
+    static let titleInset: CGFloat = 30
+
+    var onClick: (() -> Void)?
+    private let icon = NSImageView()
+    private let title = NSTextField(labelWithString: "")
+    private let subtitle = NSTextField(labelWithString: "")
+    private var symbolName = ""
+
+    init() {
+        super.init(frame: NSRect(x: 0, y: 0, width: 260, height: 44))
+        icon.symbolConfiguration = .init(pointSize: 17, weight: .semibold)
+        icon.imageAlignment = .alignCenter
+        title.font = .menuFont(ofSize: 0).bold
+        title.textColor = .labelColor
+        subtitle.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        subtitle.textColor = .secondaryLabelColor
+
+        for view in [icon, title, subtitle] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(view)
+        }
+        NSLayoutConstraint.activate([
+            icon.centerXAnchor.constraint(equalTo: leadingAnchor, constant: Self.titleInset / 2 + 2),
+            icon.centerYAnchor.constraint(equalTo: centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: 24),
+            title.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.titleInset),
+            title.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -14),
+            title.bottomAnchor.constraint(equalTo: centerYAnchor, constant: 1),
+            subtitle.leadingAnchor.constraint(equalTo: title.leadingAnchor),
+            subtitle.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -14),
+            subtitle.topAnchor.constraint(equalTo: centerYAnchor, constant: 2),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func mouseUp(with event: NSEvent) {
+        enclosingMenuItem?.menu?.cancelTracking()
+        onClick?()
+    }
+
+    // Assign only on change: re-setting views every tick makes an open menu flicker.
+    func update(title: String, subtitle: String, symbol: String, color: NSColor,
+                titleColor: NSColor, subtitleColor: NSColor) {
+        if self.title.stringValue != title { self.title.stringValue = title }
+        if self.title.textColor != titleColor { self.title.textColor = titleColor }
+        if self.subtitle.stringValue != subtitle { self.subtitle.stringValue = subtitle }
+        if self.subtitle.textColor != subtitleColor { self.subtitle.textColor = subtitleColor }
+        if symbolName != symbol {
+            symbolName = symbol
+            icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        }
+        if icon.contentTintColor != color { icon.contentTintColor = color }
+    }
+}
+
+// MARK: - Menu bar UI
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private let awake = AwakeController()
+    private let thermometer = Thermometer()
+    private let menu = NSMenu()
+    private var settings = PowerSettings.Snapshot()
+    private var temps = Thermometer.Reading(soc: nil, battery: nil, state: .nominal)
+    private var battery: Battery.Reading?
+    private var lowBatteryHandled = false
+    private var lidClosed: Bool?
+    private var wasHot = false
+    private var hasReadSystem = false
+    private var tickTimer: Timer?
+
+    // Enabled (with an action) so macOS draws it at full contrast instead of greyed out.
+    private let header = StatusHeaderView()
+    private let lidItem = NSMenuItem(title: "Stay Awake When Lid Closed", action: #selector(toggleLid), keyEquivalent: "")
+    private let loginItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLogin), keyEquivalent: "")
+    private let lowBatteryItem = NSMenuItem(title: "Sleep at 10% Battery", action: #selector(toggleLowBattery), keyEquivalent: "")
+    private let logItem = NSMenuItem(title: "Show Log…", action: #selector(openLog), keyEquivalent: "l")
+    private var hourItems: [NSMenuItem] = []
+
+    private static let lowBatteryKey = "sleepAtLowBattery"
+    private static let lowBatteryPercent = 10
+
+    private let hourOptions: [(String, Int, String)] = [
+        ("1 Hour", 1, "clock"),
+        ("2 Hours", 2, "clock"),
+        ("4 Hours", 4, "clock"),
+        ("Never", 0, "infinity"),
+    ]
+
+    private enum Mode { case normal, timed, neverSleep, lidAwake }
+    private enum Severity { case none, warn, alert }
+
+    // Never Sleep or lid-closed awake alone is a warning; both together, or running hot
+    // while the Mac cannot sleep, is an alert.
+    private var severity: Severity {
+        switch mode {
+        case .normal, .timed: return .none
+        case .neverSleep: return temps.isHot ? .alert : .warn
+        case .lidAwake: return temps.isHot || awake.selectedHours == 0 ? .alert : .warn
+        }
+    }
+
+    private var mode: Mode {
+        if settings.sleepDisabled {
+            // A timer can only end lid-awake mode if it may change pmset without a prompt.
+            return awake.endDate != nil && settings.canSetWithoutPassword ? .timed : .lidAwake
+        }
+        if awake.endDate != nil { return .timed }
+        return awake.isActive ? .neverSleep : .normal
+    }
+
+    private var sleepAtLowBattery: Bool {
+        get { UserDefaults.standard.bool(forKey: Self.lowBatteryKey) }
+        set { UserDefaults.standard.set(newValue, forKey: Self.lowBatteryKey) }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        UserDefaults.standard.register(defaults: [Self.lowBatteryKey: true])
+        awake.onExpire = { [weak self] in self?.timerExpired() }
+
+        for item in [lidItem, loginItem, lowBatteryItem, logItem] { item.target = self }
+        header.onClick = { [weak self] in self?.openLog() }
+        let headerItem = NSMenuItem()
+        headerItem.view = header
+        lidItem.image = symbol("laptopcomputer")
+        loginItem.image = symbol("power")
+        lowBatteryItem.image = symbol("battery.25percent")
+        logItem.image = symbol("doc.text")
+
+        menu.delegate = self
+        menu.autoenablesItems = false
+        menu.addItem(headerItem)
+        menu.addItem(.separator())
+        menu.addItem(lidItem)
+        menu.addItem(.separator())
+        menu.addItem(sectionHeader("Sleep After"))
+        for (i, option) in hourOptions.enumerated() {
+            let item = NSMenuItem(title: option.0, action: #selector(selectHours(_:)), keyEquivalent: "")
+            item.tag = i
+            item.target = self
+            item.image = symbol(option.2)
+            hourItems.append(item)
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        menu.addItem(sectionHeader("Settings"))
+        menu.addItem(loginItem)
+        menu.addItem(lowBatteryItem)
+        menu.addItem(.separator())
+        menu.addItem(logItem)
+        let quit = NSMenuItem(title: "Quit Zzz", action: #selector(NSApp.terminate(_:)), keyEquivalent: "q")
+        quit.image = symbol("xmark.circle")
+        menu.addItem(quit)
+
+        statusItem.menu = menu
+
+        let ws = NSWorkspace.shared.notificationCenter
+        ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.log("Mac going to sleep")
+        }
+        ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.log("Mac woke up")
+            self?.refresh(readSystem: true)
+        }
+
+        refresh(readSystem: true)
+        lidClosed = Lid.isClosed()
+        log("Zzz started · \(modeDescription) · lid-closed awake \(settings.sleepDisabled ? "on" : "off")")
+
+        // pmset, temperature and battery all change outside the app, so poll.
+        Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+            self?.refresh(readSystem: true)
+        }
+        // The lid is polled faster so open/close lands in the log at the right moment.
+        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            self?.checkLid()
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        awake.stop()
+        log("Zzz quit")
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        refresh(readSystem: true)
+        // Menus run the event-tracking run loop mode, so the countdown timer must be added there.
+        let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() }
+        RunLoop.main.add(t, forMode: .common)
+        tickTimer = t
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        tickTimer?.invalidate()
+        tickTimer = nil
+    }
+
+    // MARK: Actions
+
+    @objc private func selectHours(_ sender: NSMenuItem) {
+        let option = hourOptions[sender.tag]
+        // Picking the active option again returns to normal sleep.
+        if awake.selectedHours == option.1 {
+            awake.stop()
+            log("Sleep After cancelled · back to normal sleep")
+        } else {
+            awake.start(hours: option.1)
+            log(option.1 == 0 ? "Sleep After set to Never" : "Sleep After set to \(option.0)")
+        }
+        refresh()
+    }
+
+    @objc private func toggleLid() {
+        let want = !settings.sleepDisabled
+        if PowerSettings.setSleepDisabled(want) {
+            log("Stay Awake When Lid Closed turned \(want ? "on" : "off")")
+        } else {
+            NSSound.beep()
+            log("Stay Awake When Lid Closed: change failed or cancelled")
+        }
+        refresh(readSystem: true)
+    }
+
+    @objc private func toggleLowBattery() {
+        sleepAtLowBattery.toggle()
+        log("Sleep at 10% Battery turned \(sleepAtLowBattery ? "on" : "off")")
+        refresh()
+    }
+
+    @objc private func toggleLogin() {
+        let service = SMAppService.mainApp
+        do {
+            if service.status == .enabled { try service.unregister() } else { try service.register() }
+        } catch {
+            NSSound.beep()
+        }
+        refresh()
+    }
+
+    @objc private func openLog() {
+        if !FileManager.default.fileExists(atPath: EventLog.url.path) { log("Log created") }
+        NSWorkspace.shared.open(EventLog.url)
+    }
+
+    private func timerExpired() {
+        log("Timer expired · back to normal sleep")
+        // "Sleep after N hours" should hold with the lid closed too, so lift the
+        // lid override when the timer ends. Only possible without a password prompt.
+        if settings.sleepDisabled {
+            let ok = PowerSettings.setSleepDisabled(false, prompt: false)
+            log(ok ? "Stay Awake When Lid Closed turned off by timer"
+                   : "Could not turn off lid-closed awake without a password (run make sudoers)")
+        }
+        refresh(readSystem: true)
+    }
+
+    private func checkLid() {
+        guard let closed = Lid.isClosed(), closed != lidClosed else { return }
+        lidClosed = closed
+        temps = thermometer.read()
+        battery = Battery.read()
+        log("Lid \(closed ? "closed" : "opened") · \(modeDescription)")
+    }
+
+    private func checkLowBattery() {
+        guard let battery, battery.onBattery, battery.percent <= Self.lowBatteryPercent else {
+            lowBatteryHandled = false
+            return
+        }
+        // Only undo what Zzz is doing: in normal mode macOS already manages sleep,
+        // and forcing sleep on someone actively working would be hostile.
+        guard sleepAtLowBattery, !lowBatteryHandled, mode != .normal else { return }
+        lowBatteryHandled = true
+        log("Battery at \(battery.percent)% · stopping keep-awake and sleeping")
+        awake.stop()
+        if settings.sleepDisabled { PowerSettings.setSleepDisabled(false, prompt: false) }
+        settings = PowerSettings.read()
+        if settings.sleepDisabled {
+            log("Could not turn off lid-closed awake without a password (run make sudoers)")
+        } else {
+            PowerSettings.sleepNow()
+        }
+    }
+
+    // Log transitions that happen outside the app, so the log explains every state change.
+    private func noteChanges(old: PowerSettings.Snapshot, oldBattery: Battery.Reading?) {
+        if old.sleepDisabled != settings.sleepDisabled {
+            log("Lid-closed awake changed outside Zzz · now \(settings.sleepDisabled ? "on" : "off")")
+        }
+        if let oldBattery, let battery, oldBattery.onBattery != battery.onBattery {
+            log(battery.onBattery ? "Switched to battery" : "Plugged in")
+        }
+        if temps.isHot != wasHot {
+            wasHot = temps.isHot
+            log(temps.isHot ? "Running hot" : "Temperature back to normal")
+        }
+    }
+
+    // MARK: Rendering
+
+    private func log(_ message: String) {
+        EventLog.write("\(message) · \(detailText())")
+    }
+
+    private func symbol(_ name: String, color: NSColor? = nil) -> NSImage? {
+        let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)
+        guard let color else { return image }
+        return image?.withSymbolConfiguration(.init(paletteColors: [color]))
+    }
+
+    private func sectionHeader(_ title: String) -> NSMenuItem {
+        if #available(macOS 14.0, *) { return .sectionHeader(title: title) }
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.isEnabled = false
+        return item
+    }
+
+    private var modeDescription: String {
+        switch mode {
+        case .timed: return "sleep after \(format(awake.endDate!.timeIntervalSinceNow))"
+        case .neverSleep: return "never sleep"
+        case .lidAwake: return "never sleep, even with lid closed"
+        case .normal: return "normal sleep"
+        }
+    }
+
+    private func statusText() -> String {
+        switch mode {
+        case .timed: return "Status: Sleep after \(format(awake.endDate!.timeIntervalSinceNow))"
+        case .neverSleep, .lidAwake: return "Status: Never Sleep"
+        case .normal:
+            if settings.idleSleepMinutes == 0 { return "Status: Never Idle Sleep" }
+            return "Status: Sleep when idle \(settings.idleSleepMinutes)m"
+        }
+    }
+
+    private func format(_ seconds: TimeInterval) -> String {
+        let s = Int(max(0, seconds))
+        if s >= 3600 {
+            let m = s % 3600 / 60
+            return m == 0 ? "\(s / 3600)h" : "\(s / 3600)h\(String(format: "%02d", m))m"
+        }
+        return "\(s / 60)m\(String(format: "%02d", s % 60))s"
+    }
+
+    private func shortRemaining(_ seconds: TimeInterval) -> String {
+        // Round up so "0m" never shows while time is still left.
+        let minutes = Int((max(0, seconds) / 60).rounded(.up))
+        if minutes < 60 { return "\(minutes)m" }
+        let m = minutes % 60
+        return m == 0 ? "\(minutes / 60)h" : "\(minutes / 60)h\(String(format: "%02d", m))"
+    }
+
+    private func detailText() -> String {
+        var parts: [String] = []
+        if let soc = temps.soc { parts.append("Chip \(Int(soc.rounded()))°C") }
+        if let battery {
+            var b = "Battery \(battery.percent)%"
+            if let t = temps.battery { b += " \(Int(t.rounded()))°C" }
+            if !battery.onBattery { b += " charging" }
+            parts.append(b)
+        }
+        if temps.state.rawValue >= ProcessInfo.ThermalState.fair.rawValue {
+            parts.append(["", "Warm", "Throttling", "Critical"][temps.state.rawValue])
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func refresh(readSystem: Bool = false) {
+        if readSystem {
+            let old = settings, oldBattery = battery
+            settings = PowerSettings.read()
+            temps = thermometer.read()
+            battery = Battery.read()
+            if hasReadSystem { noteChanges(old: old, oldBattery: oldBattery) }
+            hasReadSystem = true
+            checkLowBattery()
+        }
+        let mode = self.mode
+        let severity = self.severity
+
+        let (headerSymbol, headerColor): (String, NSColor) = switch (severity, mode) {
+        case (.alert, _): ("exclamationmark.octagon.fill", .systemRed)
+        case (.warn, _): ("exclamationmark.triangle.fill", .systemOrange)
+        case (_, .timed): ("hourglass", .controlAccentColor)
+        default: ("moon.zzz.fill", .secondaryLabelColor)
+        }
+        header.update(title: statusText(), subtitle: detailText(), symbol: headerSymbol, color: headerColor,
+                      titleColor: severity == .alert ? .systemRed : .labelColor,
+                      subtitleColor: temps.isHot ? .systemRed : .secondaryLabelColor)
+
+        lidItem.state = settings.sleepDisabled ? .on : .off
+        for (i, item) in hourItems.enumerated() {
+            item.state = awake.selectedHours == hourOptions[i].1 ? .on : .off
+        }
+        loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        lowBatteryItem.state = sleepAtLowBattery ? .on : .off
+
+        if let button = statusItem.button {
+            button.image = statusImage(severity: severity)
+            // Dimmed zzz means macOS is in charge of sleep as normal.
+            button.appearsDisabled = mode == .normal
+            // A countdown makes a pending sleep obvious without opening the menu.
+            if mode == .timed, let end = awake.endDate {
+                button.attributedTitle = NSAttributedString(
+                    string: " " + shortRemaining(end.timeIntervalSinceNow),
+                    attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)])
+                button.imagePosition = .imageLeading
+            } else if !button.title.isEmpty {
+                button.title = ""
+                button.imagePosition = .imageOnly
+            }
+            button.toolTip = "\(statusText())\n\(detailText())"
+        }
+    }
+
+    private func statusImage(severity: Severity) -> NSImage? {
+        guard let base = NSImage(systemSymbolName: "zzz", accessibilityDescription: "Zzz")?
+            .withSymbolConfiguration(.init(pointSize: 14, weight: .regular))
+        else { return nil }
+        if severity == .none {
+            base.isTemplate = true
+            return base
+        }
+        let alert = severity == .alert
+        let badgeColor: NSColor = alert ? .systemRed : .systemOrange
+        // In an alert the zzz itself turns red, so it reads from across the room.
+        let glyphColor: NSColor = alert ? .systemRed : .labelColor
+        let badgeSize: CGFloat = 9
+        let size = NSSize(width: base.size.width + 6, height: max(base.size.height, 18))
+        let warning = NSImage(systemSymbolName: alert ? "exclamationmark.octagon.fill" : "exclamationmark.triangle.fill",
+                              accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: badgeSize, weight: .bold)
+                .applying(.init(paletteColors: [.white, badgeColor])))
+
+        // A coloured badge rules out a template image, so tint the zzz by hand at draw
+        // time; labelColor then resolves against the menu bar's light/dark appearance.
+        return NSImage(size: size, flipped: false) { rect in
+            let baseRect = NSRect(x: 0, y: (rect.height - base.size.height) / 2,
+                                  width: base.size.width, height: base.size.height)
+            base.draw(in: baseRect)
+            glyphColor.set()
+            baseRect.fill(using: .sourceAtop)
+
+            let badgeRect = NSRect(x: rect.width - badgeSize - 0.5, y: 0.5, width: badgeSize, height: badgeSize)
+            // Knock out a gap around the badge so it reads against the zzz strokes.
+            NSGraphicsContext.current?.compositingOperation = .clear
+            NSBezierPath(ovalIn: badgeRect.insetBy(dx: -1, dy: -1)).fill()
+            NSGraphicsContext.current?.compositingOperation = .sourceOver
+            warning?.draw(in: badgeRect)
+            return true
+        }
+    }
+}
+
+private extension NSFont {
+    var bold: NSFont { NSFontManager.shared.convert(self, toHaveTrait: .boldFontMask) }
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.setActivationPolicy(.accessory)
+app.run()

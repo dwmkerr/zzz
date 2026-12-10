@@ -1,0 +1,93 @@
+# Release Please opens a release PR from conventional commits on main. Merging it
+# tags the release, and the app job attaches Zzz.zip to it.
+#
+# Signing is optional. Without these secrets the app is ad-hoc signed and macOS
+# quarantines the download (the README covers it). With them it is signed with a
+# Developer ID and notarised:
+#   MACOS_CERT_P12 / MACOS_CERT_PASSWORD - Developer ID Application identity as base64 .p12.
+#   ASC_KEY_P8 / ASC_KEY_ID / ASC_ISSUER_ID - App Store Connect API key for notarytool.
+name: release-please
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag (e.g. v0.1.0) to rebuild artifacts for"
+        required: true
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    outputs:
+      release_created: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.release.outputs.release_created }}
+      tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || steps.release.outputs.tag_name }}
+    steps:
+      - id: release
+        if: github.event_name != 'workflow_dispatch'
+        uses: googleapis/release-please-action@v4
+        with:
+          config-file: .github/release-please-config.json
+          manifest-file: .github/.release-please-manifest.json
+
+  app:
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    runs-on: macos-15
+    env:
+      HAS_SIGNING: ${{ secrets.MACOS_CERT_P12 != '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name }}
+
+      - name: Import signing certificate
+        if: env.HAS_SIGNING == 'true'
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          keychain_pw="$(uuidgen)"
+          security create-keychain -p "$keychain_pw" build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p "$keychain_pw" build.keychain
+          security set-keychain-settings -lut 3600 build.keychain
+          echo "$MACOS_CERT_P12" | base64 --decode > cert.p12
+          security import cert.p12 -k build.keychain -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          rm cert.p12
+          # Lets codesign use the key without a keychain prompt nobody can answer.
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_pw" build.keychain
+          identity="$(security find-identity -v -p codesigning build.keychain | grep -o '"Developer ID Application[^"]*"' | head -n 1 | tr -d '"')"
+          echo "CODESIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: make zip
+
+      - name: Notarise
+        if: env.HAS_SIGNING == 'true'
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          key="$RUNNER_TEMP/AuthKey.p8"
+          printf '%s' "$ASC_KEY_P8" > "$key"
+          xcrun notarytool submit build/Zzz.zip --key "$key" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" --wait
+          rm "$key"
+          xcrun stapler staple build/Zzz.app
+          # Re-zip so the download carries the stapled ticket.
+          make -o build zip
+
+      - name: Upload to the release
+        working-directory: build
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+        run: |
+          shasum -a 256 Zzz.zip > Zzz.zip.sha256
+          gh release upload "$TAG" Zzz.zip Zzz.zip.sha256 --clobber --repo "$GITHUB_REPOSITORY"
