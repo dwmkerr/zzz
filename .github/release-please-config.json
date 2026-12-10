@@ -5,7 +5,13 @@
       "release-type": "simple",
       "package-name": "zzz",
       "bump-minor-pre-major": true,
-      "extra-files": [{ "type": "generic", "path": "Info.plist" }]
+      "extra-files": [
+        {
+          "type": "generic",
+          "path": "Info.plist"
+        }
+      ],
+      "release-as": "0.1.0"
     }
   }
 }
