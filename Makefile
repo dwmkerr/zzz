@@ -1,6 +1,6 @@
 APP := build/Zzz.app
 BIN := $(APP)/Contents/MacOS/Zzz
-SOURCES := Sources/main.swift
+SOURCES := app/main.swift
 TARGET := macos13.0
 
 default: help
@@ -15,7 +15,7 @@ build: # Build a universal (Apple Silicon + Intel) Zzz.app into build/.
 	swiftc -O -target arm64-apple-$(TARGET) -o build/arch/Zzz-arm64 $(SOURCES)
 	swiftc -O -target x86_64-apple-$(TARGET) -o build/arch/Zzz-x86_64 $(SOURCES)
 	lipo -create -output $(BIN) build/arch/Zzz-arm64 build/arch/Zzz-x86_64
-	cp Info.plist $(APP)/Contents/Info.plist
+	cp app/Info.plist $(APP)/Contents/Info.plist
 	codesign --force --sign "$${CODESIGN_IDENTITY:--}" $${CODESIGN_IDENTITY:+--options runtime --timestamp} $(APP)
 
 .PHONY: run

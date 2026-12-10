@@ -8,10 +8,11 @@
       "extra-files": [
         {
           "type": "generic",
-          "path": "Info.plist"
+          "path": "app/Info.plist"
         }
       ],
-      "release-as": "0.1.0"
+      "release-as": "0.1.0",
+      "changelog-path": "docs/CHANGELOG.md"
     }
   }
 }
