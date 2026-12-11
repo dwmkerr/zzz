@@ -318,6 +318,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let loginItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLogin), keyEquivalent: "")
     private let lowBatteryItem = NSMenuItem(title: "Sleep at 10% Battery", action: #selector(toggleLowBattery), keyEquivalent: "")
     private let logItem = NSMenuItem(title: "Show Log…", action: #selector(openLog), keyEquivalent: "l")
+    private let resetItem = NSMenuItem(title: "Reset", action: #selector(resetTimer), keyEquivalent: "")
     private var hourItems: [NSMenuItem] = []
 
     private static let lowBatteryKey = "sleepAtLowBattery"
@@ -361,7 +362,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         UserDefaults.standard.register(defaults: [Self.lowBatteryKey: true])
         awake.onExpire = { [weak self] in self?.timerExpired() }
 
-        for item in [lidItem, loginItem, lowBatteryItem, logItem] { item.target = self }
+        for item in [lidItem, loginItem, lowBatteryItem, logItem, resetItem] { item.target = self }
         header.onClick = { [weak self] in self?.openLog() }
         let headerItem = NSMenuItem()
         headerItem.view = header
@@ -369,6 +370,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         loginItem.image = symbol("power")
         lowBatteryItem.image = symbol("battery.25percent")
         logItem.image = symbol("doc.text")
+        resetItem.image = symbol("arrow.counterclockwise")
 
         menu.delegate = self
         menu.autoenablesItems = false
@@ -377,6 +379,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(lidItem)
         menu.addItem(.separator())
         menu.addItem(sectionHeader("Sleep After"))
+        menu.addItem(resetItem)
         for (i, option) in hourOptions.enumerated() {
             let item = NSMenuItem(title: option.0, action: #selector(selectHours(_:)), keyEquivalent: "")
             item.tag = i
@@ -450,6 +453,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             awake.start(hours: option.1)
             log(option.1 == 0 ? "Sleep After set to Never" : "Sleep After set to \(option.0)")
         }
+        refresh()
+    }
+
+    // Reset stays enabled even with nothing to reset, because macOS hides the image of a
+    // disabled item and the icon should always show.
+    @objc private func resetTimer() {
+        guard awake.selectedHours != nil else { return }
+        awake.stop()
+        log("Sleep After reset · back to normal sleep")
         refresh()
     }
 
@@ -640,9 +652,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lowBatteryItem.state = sleepAtLowBattery ? .on : .off
 
         if let button = statusItem.button {
-            button.image = statusImage(severity: severity)
-            // Dimmed zzz means macOS is in charge of sleep as normal.
-            button.appearsDisabled = mode == .normal
+            button.image = statusImage(severity: severity, stayingAwake: mode != .normal)
             // A countdown makes a pending sleep obvious without opening the menu.
             if mode == .timed, let end = awake.endDate {
                 button.attributedTitle = NSAttributedString(
@@ -657,42 +667,108 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func statusImage(severity: Severity) -> NSImage? {
+    // The badge answers "will my Mac sleep?": a closed eye means macOS sleeps as normal,
+    // an open eye means Zzz is keeping it awake, and a warning or alert replaces the eye
+    // when that needs attention.
+    private func statusImage(severity: Severity, stayingAwake: Bool) -> NSImage? {
         guard let base = NSImage(systemSymbolName: "zzz", accessibilityDescription: "Zzz")?
             .withSymbolConfiguration(.init(pointSize: 14, weight: .regular))
         else { return nil }
-        if severity == .none {
-            base.isTemplate = true
-            return base
+        let warning: (symbol: String, color: NSColor)? = switch severity {
+        case .alert: ("exclamationmark.octagon.fill", .systemRed)
+        case .warn: ("exclamationmark.triangle.fill", .systemOrange)
+        case .none: nil
         }
-        let alert = severity == .alert
-        let badgeColor: NSColor = alert ? .systemRed : .systemOrange
-        // In an alert the zzz itself turns red, so it reads from across the room.
-        let glyphColor: NSColor = alert ? .systemRed : .labelColor
+        // The badge carries the state, so the zzz steps back to grey. In an alert it
+        // turns red instead, so it reads from across the room.
+        let glyphColor: NSColor = severity == .alert ? .systemRed : .labelColor
+        let glyphAlpha: CGFloat = severity == .alert ? 1 : 0.5
+        // A template image is tinted from alpha alone, so its eye must be fully opaque;
+        // labelColor is slightly translucent and leaves the eye looking faded.
+        let eyeColor: NSColor = warning == nil ? .black : .labelColor
         let badgeSize: CGFloat = 9
         let size = NSSize(width: base.size.width + 6, height: max(base.size.height, 18))
-        let warning = NSImage(systemSymbolName: alert ? "exclamationmark.octagon.fill" : "exclamationmark.triangle.fill",
-                              accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: badgeSize, weight: .bold)
-                .applying(.init(paletteColors: [.white, badgeColor])))
+        let badge = warning.flatMap {
+            NSImage(systemSymbolName: $0.symbol, accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: badgeSize, weight: .bold)
+                    .applying(.init(paletteColors: [.white, $0.color])))
+        }
 
-        // A coloured badge rules out a template image, so tint the zzz by hand at draw
-        // time; labelColor then resolves against the menu bar's light/dark appearance.
-        return NSImage(size: size, flipped: false) { rect in
+        // Tint the zzz by hand at draw time so a coloured badge can sit beside it;
+        // labelColor then resolves against the menu bar's light/dark appearance.
+        let image = NSImage(size: size, flipped: false) { rect in
             let baseRect = NSRect(x: 0, y: (rect.height - base.size.height) / 2,
                                   width: base.size.width, height: base.size.height)
+            // Tint inside a transparency layer, then fade the whole layer: tinting with a
+            // translucent colour via sourceAtop keeps the symbol's full alpha.
+            let cg = NSGraphicsContext.current!.cgContext
+            cg.saveGState()
+            cg.setAlpha(glyphAlpha)
+            cg.beginTransparencyLayer(auxiliaryInfo: nil)
             base.draw(in: baseRect)
             glyphColor.set()
             baseRect.fill(using: .sourceAtop)
+            cg.endTransparencyLayer()
+            cg.restoreGState()
 
             let badgeRect = NSRect(x: rect.width - badgeSize - 0.5, y: 0.5, width: badgeSize, height: badgeSize)
             // Knock out a gap around the badge so it reads against the zzz strokes.
             NSGraphicsContext.current?.compositingOperation = .clear
             NSBezierPath(ovalIn: badgeRect.insetBy(dx: -1, dy: -1)).fill()
             NSGraphicsContext.current?.compositingOperation = .sourceOver
-            warning?.draw(in: badgeRect)
+            if let badge {
+                badge.draw(in: badgeRect)
+            } else {
+                // A closed eye greys out with the zzz: nothing needs attention.
+                NSGraphicsContext.current!.cgContext.setAlpha(stayingAwake ? 1 : glyphAlpha)
+                Self.drawEye(in: badgeRect, open: stayingAwake, color: eyeColor)
+            }
             return true
         }
+        // Without a coloured badge, a template image lets macOS tint and highlight it
+        // like any other menu bar icon.
+        image.isTemplate = warning == nil
+        return image
+    }
+
+    // SF Symbols has no closed eye, so draw both eyes by hand to keep them a pair:
+    // a shut lid with lashes hanging down, or an open eye with lashes standing up.
+    private static func drawEye(in r: NSRect, open: Bool, color: NSColor) {
+        let w = r.width, h = r.height
+        let left = NSPoint(x: r.minX + w * 0.05, y: 0), right = NSPoint(x: r.maxX - w * 0.05, y: 0)
+        let path = NSBezierPath()
+        func lid(at y: CGFloat, bulge: CGFloat, from a: NSPoint, to b: NSPoint) {
+            path.curve(to: NSPoint(x: b.x, y: y),
+                       controlPoint1: NSPoint(x: a.x < b.x ? r.minX + w * 0.3 : r.maxX - w * 0.3, y: y + h * bulge),
+                       controlPoint2: NSPoint(x: a.x < b.x ? r.maxX - w * 0.3 : r.minX + w * 0.3, y: y + h * bulge))
+        }
+        // Lashes start on the lid's curve and fan outwards; up when open, down when shut.
+        func lashes(lid y: CGFloat, direction: CGFloat) {
+            for (dx, length): (CGFloat, CGFloat) in [(-0.3, 0.22), (0, 0.26), (0.3, 0.22)] {
+                let start = NSPoint(x: r.midX + w * dx, y: y + direction * h * (dx == 0 ? 0.34 : 0.26))
+                path.move(to: start)
+                path.line(to: NSPoint(x: start.x + w * dx * 0.3, y: start.y + direction * h * length))
+            }
+        }
+        color.set()
+        if open {
+            let y = r.minY + h * 0.36
+            path.move(to: NSPoint(x: left.x, y: y))
+            lid(at: y, bulge: 0.45, from: left, to: right)
+            lid(at: y, bulge: -0.4, from: right, to: left)
+            lashes(lid: y, direction: 1)
+            let pupil = w * 0.15
+            NSBezierPath(ovalIn: NSRect(x: r.midX - pupil, y: y + h * 0.02 - pupil, width: pupil * 2, height: pupil * 2)).fill()
+        } else {
+            let y = r.minY + h * 0.62
+            path.move(to: NSPoint(x: left.x, y: y))
+            lid(at: y, bulge: -0.45, from: left, to: right)
+            lashes(lid: y, direction: -1)
+        }
+        path.lineWidth = 1.5
+        path.lineCapStyle = .round
+        path.lineJoinStyle = .round
+        path.stroke()
     }
 }
 

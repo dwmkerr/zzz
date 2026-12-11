@@ -8,7 +8,7 @@ opacity keyframe, so it animates on GitHub without JavaScript.
 
 from pathlib import Path
 
-W, H = 720, 412
+W, H = 720, 436
 BAR_H = 28
 ICON_X = 392  # left edge of the zzz item in the menu bar
 MENU_X, MENU_Y, MENU_W = 372, 34, 300
@@ -53,6 +53,33 @@ def octagon(cx, cy, size, color):
     )
 
 
+def eye(cx, cy, size, color):
+    # The closed eye flipped open: lashes stand up from the upper lid.
+    w, mid = size / 2, cy + size * 0.14
+    lashes = "".join(
+        f"M{cx + size * dx},{mid - size * (0.34 if dx == 0 else 0.26)} l{size * dx * 0.3},{-size * (0.26 if dx == 0 else 0.22)}"
+        for dx in (-0.3, 0, 0.3)
+    )
+    return (
+        f'<path d="M{cx - w * 0.9},{mid} C{cx - w * 0.4},{mid - size * 0.45} {cx + w * 0.4},{mid - size * 0.45} {cx + w * 0.9},{mid} '
+        f'C{cx + w * 0.4},{mid + size * 0.4} {cx - w * 0.4},{mid + size * 0.4} {cx - w * 0.9},{mid} Z {lashes}" '
+        f'fill="none" stroke="{color}" stroke-width="{size / 8}" stroke-linecap="round" stroke-linejoin="round"/>'
+        f'<circle cx="{cx}" cy="{mid - size * 0.02}" r="{size * 0.15}" fill="{color}"/>'
+    )
+
+
+def closed_eye(cx, cy, size, color):
+    # Matches the app's hand-drawn lid: SF Symbols has no closed eye.
+    w, lid = size / 2, cy - size * 0.12
+    lashes = "".join(
+        f"M{cx + size * dx},{cy + size * 0.2} l{size * dx * 0.3},{size * 0.24}" for dx in (-0.3, 0, 0.3)
+    )
+    return (
+        f'<path d="M{cx - w * 0.9},{lid} C{cx - w * 0.4},{lid + size * 0.45} {cx + w * 0.4},{lid + size * 0.45} {cx + w * 0.9},{lid} {lashes}" '
+        f'fill="none" stroke="{color}" stroke-width="{size / 8}" stroke-linecap="round"/>'
+    )
+
+
 def hourglass(cx, cy, size, color):
     s = size / 2
     return (
@@ -83,14 +110,17 @@ def menu_bar(severity="none", countdown=None, pressed=False):
     out = []
     if pressed:
         out.append(f'<rect x="{ICON_X - 6}" y="3" width="{36 + (30 if countdown else 0)}" height="22" rx="5" fill="#ffffff" opacity="0.18"/>')
-    glyph = {"none": ("#fff", 0.5), "timed": ("#fff", 1), "warn": ("#fff", 1), "alert": (RED, 1)}[severity]
-    out.append(zzz(ICON_X, 5, *glyph))
+    out.append(zzz(ICON_X, 5, *((RED, 1) if severity == "alert" else ("#fff", 0.5))))
+    if severity == "none":
+        out.append(f'<g opacity="0.5">{closed_eye(ICON_X + 22, 20, 10, "#fff")}</g>')
+    if severity == "timed":
+        out.append(eye(ICON_X + 22, 20, 10, "#fff"))
     if severity == "warn":
         out.append(triangle(ICON_X + 22, 20, 9, ORANGE))
     if severity == "alert":
         out.append(octagon(ICON_X + 22, 20, 10, RED))
     if countdown:
-        out.append(text(ICON_X + 25, 19, countdown, 12, "#fff", 500))
+        out.append(text(ICON_X + 30, 19, countdown, 12, "#fff", 500))
     return "".join(out)
 
 
@@ -102,6 +132,7 @@ def menu(status, detail, icon, ticks, hover=None, title_color="#fff"):
         ("item", "Stay Awake When Lid Closed"),
         ("sep", None),
         ("section", "Sleep After"),
+        ("item", "Reset"),
         ("item", "1 Hour"),
         ("item", "2 Hours"),
         ("item", "4 Hours"),
@@ -153,7 +184,7 @@ def cursor(x, y):
 
 
 def row_y(label):
-    order = {"Stay Awake When Lid Closed": 0, "1 Hour": 1, "2 Hours": 2, "4 Hours": 3, "Never": 4}
+    order = {"Stay Awake When Lid Closed": 0, "Reset": 1, "1 Hour": 2, "2 Hours": 3, "4 Hours": 4, "Never": 5}
     base = MENU_Y + 5 + 46 + 11
     if label == "Stay Awake When Lid Closed":
         return base + 12
