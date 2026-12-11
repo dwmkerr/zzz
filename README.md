@@ -6,11 +6,13 @@ A macOS menu bar app that shows when your Mac will sleep and warns you when it w
 
 ## Install
 
-Paste this into Claude Code, Codex or any coding agent:
+```sh
+brew install --cask dwmkerr/tools/zzz
+```
 
-```
-Install https://github.com/dwmkerr/zzz
-```
+Stay Awake When Lid Closed needs root. To change it without a password, allow Zzz in System Settings > General > Login Items & Extensions. Until then Zzz asks for your password each time.
+
+The log is at `~/Library/Logs/Zzz/zzz.log`.
 
 ## Development
 
@@ -23,9 +25,9 @@ make sudoers     # optional: change lid-closed sleep without a password prompt
 make             # list all targets
 ```
 
-Stay Awake When Lid Closed runs `pmset -a disablesleep 1`, which needs root. Without `make sudoers` Zzz asks for your password each time, and timers or low battery can't turn it off while the lid is shut.
+A local build is ad-hoc signed, so its lid helper stays off and `make sudoers` replaces it. To test the helper, sign with your own certificate: `make install CODESIGN_IDENTITY="Apple Development: ..."`.
 
-The log is at `~/Library/Logs/Zzz/zzz.log`. To uninstall, run `make uninstall unsudoers`.
+To uninstall, run `make uninstall unsudoers`.
 
 ## License
 

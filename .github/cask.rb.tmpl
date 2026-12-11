@@ -1,0 +1,35 @@
+# Cask for dwmkerr/homebrew-tools (Casks/zzz.rb), rendered by the release workflow with
+# envsubst. VERSION, TAG and SHA_APP come from the release's notarised Zzz.zip.
+cask "zzz" do
+  version "${VERSION}"
+  sha256 "${SHA_APP}"
+
+  url "https://github.com/dwmkerr/zzz/releases/download/${TAG}/Zzz.zip"
+  name "Zzz"
+  desc "Menu bar app that shows when your Mac will sleep and warns when it won't"
+  homepage "https://github.com/dwmkerr/zzz"
+
+  depends_on macos: ">= :ventura"
+
+  app "Zzz.app"
+
+  # Zzz is a menu bar app with no Dock icon, so open it or the install looks like it did nothing.
+  # Its first launch also registers the lid helper, which macOS then asks you to approve.
+  postflight do
+    system_command "/usr/bin/open", args: ["-a", "#{appdir}/Zzz.app"]
+  end
+
+  # The helper and login item are left registered on uninstall, because brew upgrade
+  # uninstalls too and would make you approve the helper again after every update.
+  uninstall quit: "com.dwmkerr.zzz"
+
+  zap trash: [
+    "~/Library/Logs/Zzz",
+    "~/Library/Preferences/com.dwmkerr.zzz.plist",
+  ]
+
+  caveats <<~EOS
+    Zzz is in the menu bar. To change lid-closed sleep without a password, allow
+    Zzz in System Settings > General > Login Items & Extensions.
+  EOS
+end
