@@ -338,7 +338,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // while the Mac cannot sleep, is an alert.
     private var severity: Severity {
         switch mode {
-        case .normal, .timed: return .none
+        case .normal: return .none
+        // A timer that will end lid-closed awake still leaves a closed Mac running until
+        // then, so it warns like lid-closed awake does.
+        case .timed: return settings.sleepDisabled ? (temps.isHot ? .alert : .warn) : .none
         case .neverSleep: return temps.isHot ? .alert : .warn
         case .lidAwake: return temps.isHot || awake.selectedHours == 0 ? .alert : .warn
         }
