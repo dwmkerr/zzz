@@ -379,8 +379,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.autoenablesItems = false
         menu.addItem(headerItem)
         menu.addItem(.separator())
-        menu.addItem(lidItem)
-        menu.addItem(.separator())
         menu.addItem(sectionHeader("Sleep After"))
         menu.addItem(resetItem)
         for (i, option) in hourOptions.enumerated() {
@@ -393,6 +391,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         menu.addItem(.separator())
         menu.addItem(sectionHeader("Settings"))
+        menu.addItem(lidItem)
         menu.addItem(loginItem)
         menu.addItem(lowBatteryItem)
         menu.addItem(.separator())
