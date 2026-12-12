@@ -129,8 +129,6 @@ def menu(status, detail, icon, ticks, hover=None, title_color="#fff"):
     rows = [
         ("header", None),
         ("sep", None),
-        ("item", "Stay Awake When Lid Closed"),
-        ("sep", None),
         ("section", "Sleep After"),
         ("item", "Reset"),
         ("item", "1 Hour"),
@@ -139,6 +137,7 @@ def menu(status, detail, icon, ticks, hover=None, title_color="#fff"):
         ("item", "Never"),
         ("sep", None),
         ("section", "Settings"),
+        ("item", "Stay Awake When Lid Closed"),
         ("item", "Launch at Login"),
         ("item", "Sleep at 10% Battery"),
         ("sep", None),
@@ -184,11 +183,12 @@ def cursor(x, y):
 
 
 def row_y(label):
-    order = {"Stay Awake When Lid Closed": 0, "Reset": 1, "1 Hour": 2, "2 Hours": 3, "4 Hours": 4, "Never": 5}
-    base = MENU_Y + 5 + 46 + 11
+    order = ["Reset", "1 Hour", "2 Hours", "4 Hours", "Never"]
+    sleep_after = MENU_Y + 5 + 46 + 11 + 22
     if label == "Stay Awake When Lid Closed":
-        return base + 12
-    return base + ROW + 11 + 22 + (order[label] - 1) * ROW + 12
+        # Below the Sleep After rows, a separator and the Settings header.
+        return sleep_after + len(order) * ROW + 11 + 22 + 12
+    return sleep_after + order.index(label) * ROW + 12
 
 
 DETAIL = "Chip 41°C · Battery 82%"

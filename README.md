@@ -10,7 +10,7 @@ A macOS menu bar app that shows when your Mac will sleep and warns you when it w
 brew install --cask dwmkerr/tools/zzz
 ```
 
-Stay Awake When Lid Closed needs root. To change it without a password, allow Zzz in System Settings > General > Login Items & Extensions. Until then Zzz asks for your password each time.
+Zzz starts at login. Stay Awake When Lid Closed needs root: the first time you turn it on, Zzz asks you to allow it in Login Items & Extensions, so it never needs your password.
 
 The log is at `~/Library/Logs/Zzz/zzz.log`.
 

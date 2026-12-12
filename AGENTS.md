@@ -8,7 +8,7 @@ macOS menu bar app built with `swiftc` via the Makefile (no Xcode project):
 
 ## Installing for a user
 
-When asked to install Zzz, run `brew install --cask dwmkerr/tools/zzz`. Then tell the user to allow Zzz in System Settings > General > Login Items & Extensions, so lid-closed sleep changes without a password.
+When asked to install Zzz, run `brew install --cask dwmkerr/tools/zzz`. Zzz turns on Launch at Login itself, and asks for Login Items approval the first time lid-closed awake is turned on.
 
 ## Developing
 
@@ -16,5 +16,5 @@ When asked to install Zzz, run `brew install --cask dwmkerr/tools/zzz`. Then tel
 - After UI changes that the README animation shows, update `docs/demo/render.py` and run `make demo-svg`. CI fails if `docs/demo.svg` is stale.
 - Commits use conventional commit format; release-please cuts releases and bumps the version in `app/Info.plist`.
 - Lid-closed sleep is `pmset disablesleep`, a system-wide setting that needs root. Never leave it changed during testing.
-- The helper only registers from a signed build in /Applications, and it only accepts calls from `com.dwmkerr.zzz` signed by its own team. Ad-hoc builds fall back to `make sudoers`, then a password prompt.
+- The helper registers the first time lid-closed awake is turned on, only from a signed build in /Applications, and it only accepts calls from `com.dwmkerr.zzz` signed by its own team. Ad-hoc builds fall back to `make sudoers`, then a password prompt.
 - Releases are signed and notarised in CI, and the `brew` job pushes `.github/cask.rb.tmpl` to the dwmkerr/homebrew-tools tap.

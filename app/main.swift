@@ -61,10 +61,10 @@ enum LidHelper {
         else { return nil }
         do {
             try service.register()
-            return "Lid helper registered · approve Zzz in Login Items to skip the password"
+            return "Lid helper registered"
         } catch {
             // register() reports approval as an error, but the status says what happened.
-            if needsApproval { return "Lid helper added · approve Zzz in Login Items to skip the password" }
+            if needsApproval { return "Lid helper added · waiting for approval in Login Items" }
             return "Lid helper could not register: \(error.localizedDescription)"
         }
     }
@@ -92,7 +92,6 @@ enum PowerSettings {
         var sleepDisabled = false
         var idleSleepMinutes = 0  // 0 = never
         var canSetWithoutPassword = false
-        var helperNeedsApproval = false
     }
 
     static func read() -> Snapshot {
@@ -104,7 +103,6 @@ enum PowerSettings {
             if parts[0] == "sleep" { snap.idleSleepMinutes = Int(parts[1]) ?? 0 }
         }
         snap.canSetWithoutPassword = canSetWithoutPassword
-        snap.helperNeedsApproval = LidHelper.needsApproval
         return snap
     }
 
@@ -364,10 +362,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let lowBatteryItem = NSMenuItem(title: "Sleep at 10% Battery", action: #selector(toggleLowBattery), keyEquivalent: "")
     private let logItem = NSMenuItem(title: "Show Log…", action: #selector(openLog), keyEquivalent: "l")
     private let resetItem = NSMenuItem(title: "Reset", action: #selector(resetTimer), keyEquivalent: "")
-    private let helperItem = NSMenuItem(title: "Allow Without Password…", action: #selector(openLoginItems), keyEquivalent: "")
     private var hourItems: [NSMenuItem] = []
 
     private static let lowBatteryKey = "sleepAtLowBattery"
+    private static let launchAtLoginOfferedKey = "launchAtLoginOffered"
+    private static let helperDeclinedKey = "lidHelperDeclined"
     private static let lowBatteryPercent = 10
 
     private let hourOptions: [(String, Int, String)] = [
@@ -411,7 +410,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         UserDefaults.standard.register(defaults: [Self.lowBatteryKey: true])
         awake.onExpire = { [weak self] in self?.timerExpired() }
 
-        for item in [lidItem, loginItem, lowBatteryItem, logItem, resetItem, helperItem] { item.target = self }
+        for item in [lidItem, loginItem, lowBatteryItem, logItem, resetItem] { item.target = self }
         header.onClick = { [weak self] in self?.openLog() }
         let headerItem = NSMenuItem()
         headerItem.view = header
@@ -420,14 +419,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lowBatteryItem.image = symbol("battery.25percent")
         logItem.image = symbol("doc.text")
         resetItem.image = symbol("arrow.counterclockwise")
-        helperItem.image = symbol("lock.open")
 
         menu.delegate = self
         menu.autoenablesItems = false
         menu.addItem(headerItem)
-        menu.addItem(.separator())
-        menu.addItem(lidItem)
-        menu.addItem(helperItem)
         menu.addItem(.separator())
         menu.addItem(sectionHeader("Sleep After"))
         menu.addItem(resetItem)
@@ -441,6 +436,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         menu.addItem(.separator())
         menu.addItem(sectionHeader("Settings"))
+        menu.addItem(lidItem)
         menu.addItem(loginItem)
         menu.addItem(lowBatteryItem)
         menu.addItem(.separator())
@@ -460,11 +456,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.refresh(readSystem: true)
         }
 
-        let helperMessage = LidHelper.registerIfPossible()
         refresh(readSystem: true)
         lidClosed = Lid.isClosed()
         log("Zzz started · \(modeDescription) · lid-closed awake \(settings.sleepDisabled ? "on" : "off")")
-        if let helperMessage { log(helperMessage) }
+        enableLaunchAtLoginOnce()
 
         // pmset, temperature and battery all change outside the app, so poll.
         Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
@@ -518,11 +513,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refresh()
     }
 
-    @objc private func openLoginItems() {
-        SMAppService.openSystemSettingsLoginItems()
+    /// A menu bar app is only useful if it's running, so the first launch from /Applications
+    /// turns on Launch at Login. It only happens once, so turning it off sticks.
+    private func enableLaunchAtLoginOnce() {
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: Self.launchAtLoginOfferedKey),
+              Bundle.main.bundlePath.hasPrefix("/Applications/")
+        else { return }
+        defaults.set(true, forKey: Self.launchAtLoginOfferedKey)
+        do {
+            try SMAppService.mainApp.register()
+            log("Launch at Login turned on")
+        } catch {
+            log("Launch at Login could not be turned on: \(error.localizedDescription)")
+        }
+        refresh()
+    }
+
+    /// The helper is registered the first time it's needed, so a fresh install doesn't
+    /// raise a Login Items notification for a feature the user may never use. Returns false
+    /// when the user went to approve it, so the change waits until they come back.
+    private func prepareLidHelper() -> Bool {
+        if let message = LidHelper.registerIfPossible() { log(message) }
+        guard LidHelper.needsApproval, !UserDefaults.standard.bool(forKey: Self.helperDeclinedKey) else { return true }
+        let alert = NSAlert()
+        alert.messageText = "Change lid-closed sleep without a password?"
+        alert.informativeText = "Allow Zzz in Login Items & Extensions. You only need to do this once, and timers can then end lid-closed awake while the lid is shut."
+        alert.addButton(withTitle: "Open Settings")
+        alert.addButton(withTitle: "Use Password")
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn {
+            SMAppService.openSystemSettingsLoginItems()
+            log("Opened Login Items to approve the lid helper")
+            return false
+        }
+        UserDefaults.standard.set(true, forKey: Self.helperDeclinedKey)
+        log("Lid helper declined · using the password prompt")
+        return true
     }
 
     @objc private func toggleLid() {
+        guard prepareLidHelper() else { return }
         let want = !settings.sleepDisabled
         if PowerSettings.setSleepDisabled(want) {
             log("Stay Awake When Lid Closed turned \(want ? "on" : "off")")
@@ -702,8 +733,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                       subtitleColor: temps.isHot ? .systemRed : .secondaryLabelColor)
 
         lidItem.state = settings.sleepDisabled ? .on : .off
-        // Shown until the helper is approved, so the password prompt has a visible way out.
-        helperItem.isHidden = !settings.helperNeedsApproval
         for (i, item) in hourItems.enumerated() {
             item.state = awake.selectedHours == hourOptions[i].1 ? .on : .off
         }

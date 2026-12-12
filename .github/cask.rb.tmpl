@@ -14,7 +14,6 @@ cask "zzz" do
   app "Zzz.app"
 
   # Zzz is a menu bar app with no Dock icon, so open it or the install looks like it did nothing.
-  # Its first launch also registers the lid helper, which macOS then asks you to approve.
   postflight do
     system_command "/usr/bin/open", args: ["-a", "#{appdir}/Zzz.app"]
   end
@@ -29,7 +28,8 @@ cask "zzz" do
   ]
 
   caveats <<~EOS
-    Zzz is in the menu bar. To change lid-closed sleep without a password, allow
-    Zzz in System Settings > General > Login Items & Extensions.
+    Zzz is in the menu bar and starts at login. The first time you turn on
+    Stay Awake When Lid Closed, allow Zzz in Login Items & Extensions so it
+    can change lid-closed sleep without a password.
   EOS
 end
