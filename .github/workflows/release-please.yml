@@ -6,6 +6,11 @@
 # Developer ID and notarised:
 #   MACOS_CERT_P12 / MACOS_CERT_PASSWORD - Developer ID Application identity as base64 .p12.
 #   ASC_KEY_P8 / ASC_KEY_ID / ASC_ISSUER_ID - App Store Connect API key for notarytool.
+#
+# The brew job then publishes the cask to dwmkerr/homebrew-tools. It runs only for
+# signed releases, because the lid helper needs a signed build. It needs:
+#   HOMEBREW_TAP_GITHUB_TOKEN - fine-grained PAT with Contents read+write on
+#     dwmkerr/homebrew-tools only. GITHUB_TOKEN cannot push to another repository.
 name: release-please
 
 on:
@@ -91,3 +96,43 @@ jobs:
         run: |
           shasum -a 256 Zzz.zip > Zzz.zip.sha256
           gh release upload "$TAG" Zzz.zip Zzz.zip.sha256 --clobber --repo "$GITHUB_REPOSITORY"
+
+  # Reads the uploaded checksum rather than rebuilding, so a dispatch with an older tag
+  # republishes that version's cask.
+  brew:
+    needs: [release-please, app]
+    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    runs-on: ubuntu-latest
+    env:
+      CAN_PUBLISH: ${{ secrets.MACOS_CERT_P12 != '' && secrets.HOMEBREW_TAP_GITHUB_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@v4
+        if: env.CAN_PUBLISH == 'true'
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name }}
+
+      - name: Update cask
+        if: env.CAN_PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+        run: |
+          export TAG
+          export VERSION="${TAG##*v}"
+          export SHA_APP="$(gh release download "$TAG" --pattern Zzz.zip.sha256 -O - --repo "$GITHUB_REPOSITORY" | cut -d' ' -f1)"
+          envsubst '$VERSION $TAG $SHA_APP' < .github/cask.rb.tmpl > zzz.rb
+
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/dwmkerr/homebrew-tools.git" tap
+          mkdir -p tap/Casks
+          cp zzz.rb tap/Casks/zzz.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/zzz.rb
+          if git diff --cached --quiet; then
+            echo "cask already at ${TAG}" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git commit -m "chore: update zzz cask to ${TAG}"
+          git push
