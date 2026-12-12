@@ -124,28 +124,30 @@ def menu_bar(severity="none", countdown=None, pressed=False):
     return "".join(out)
 
 
+ROWS = [
+    ("header", None),
+    ("sep", None),
+    ("section", "Sleep After"),
+    ("item", "Reset"),
+    ("item", "1 Hour"),
+    ("item", "2 Hours"),
+    ("item", "4 Hours"),
+    ("item", "Never"),
+    ("sep", None),
+    ("section", "Settings"),
+    ("item", "Stay Awake When Lid Closed"),
+    ("item", "Launch at Login"),
+    ("item", "Sleep at 10% Battery"),
+    ("sep", None),
+    ("item", "Show Log…"),
+    ("item", "Quit Zzz"),
+]
+HEIGHTS = {"header": 46, "sep": 11, "section": 22, "item": ROW}
+
+
 def menu(status, detail, icon, ticks, hover=None, title_color="#fff"):
     """ticks: set of item names with a checkmark; hover: item name highlighted."""
-    rows = [
-        ("header", None),
-        ("sep", None),
-        ("item", "Stay Awake When Lid Closed"),
-        ("sep", None),
-        ("section", "Sleep After"),
-        ("item", "Reset"),
-        ("item", "1 Hour"),
-        ("item", "2 Hours"),
-        ("item", "4 Hours"),
-        ("item", "Never"),
-        ("sep", None),
-        ("section", "Settings"),
-        ("item", "Launch at Login"),
-        ("item", "Sleep at 10% Battery"),
-        ("sep", None),
-        ("item", "Show Log…"),
-        ("item", "Quit Zzz"),
-    ]
-    heights = {"header": 46, "sep": 11, "section": 22, "item": ROW}
+    rows, heights = ROWS, HEIGHTS
     total = sum(heights[k] for k, _ in rows) + 10
     out = [
         f'<rect x="{MENU_X}" y="{MENU_Y}" width="{MENU_W}" height="{total}" rx="11" fill="#2c2c2e" '
@@ -184,11 +186,13 @@ def cursor(x, y):
 
 
 def row_y(label):
-    order = {"Stay Awake When Lid Closed": 0, "Reset": 1, "1 Hour": 2, "2 Hours": 3, "4 Hours": 4, "Never": 5}
-    base = MENU_Y + 5 + 46 + 11
-    if label == "Stay Awake When Lid Closed":
-        return base + 12
-    return base + ROW + 11 + 22 + (order[label] - 1) * ROW + 12
+    """Cursor y for an item: a little below its top edge."""
+    y = MENU_Y + 5
+    for kind, name in ROWS:
+        if name == label and kind == "item":
+            return y + 12
+        y += HEIGHTS[kind]
+    raise KeyError(label)
 
 
 DETAIL = "Chip 41°C · Battery 82%"
