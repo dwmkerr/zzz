@@ -2,7 +2,7 @@
 
 A macOS menu bar app that shows when your Mac will sleep and warns you when it won't.
 
-![Zzz: set Sleep After 2 Hours and watch the countdown, switch to Never for a warning, then stay awake with the lid closed for a red alert](./docs/demo.svg)
+![Zzz: set Sleep After +2 Hours and watch the countdown, switch to Never for a warning, then stay awake with the lid closed for a red alert](./docs/demo.svg)
 
 ## Install
 

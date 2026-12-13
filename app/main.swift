@@ -9,28 +9,49 @@ final class AwakeController {
     private var systemAssertion: IOPMAssertionID = 0
     private var displayAssertion: IOPMAssertionID = 0
     private var timer: Timer?
+    private var activity: NSObjectProtocol?
     private(set) var endDate: Date?
-    private(set) var selectedHours: Int?  // nil = off, 0 = never sleep
     var onExpire: (() -> Void)?
 
     var isActive: Bool { systemAssertion != 0 }
+    var neverSleeps: Bool { isActive && endDate == nil }
 
-    func start(hours: Int) {
-        stop()
-        let reason = "Zzz: keep awake" as CFString
-        IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
-                                    IOPMAssertionLevel(kIOPMAssertionLevelOn), reason, &systemAssertion)
-        IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
-                                    IOPMAssertionLevel(kIOPMAssertionLevelOn), reason, &displayAssertion)
-        selectedHours = hours
-        if hours > 0 {
-            let duration = TimeInterval(hours * 3600)
-            endDate = Date().addingTimeInterval(duration)
-            timer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
-                self?.stop()
-                self?.onExpire?()
-            }
+    /// Keeps the Mac awake until `until`, or with no end when it's nil.
+    func start(until end: Date?) {
+        if !isActive {
+            let reason = "Zzz: keep awake" as CFString
+            IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
+                                        IOPMAssertionLevel(kIOPMAssertionLevelOn), reason, &systemAssertion)
+            IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+                                        IOPMAssertionLevel(kIOPMAssertionLevelOn), reason, &displayAssertion)
         }
+        timer?.invalidate()
+        timer = nil
+        endDate = end
+        guard let end else { return }
+        // App Nap can hold a timer back for minutes in a windowless app, which would leave
+        // the countdown stuck at 0m. This opts out of App Nap without blocking sleep.
+        if activity == nil {
+            activity = ProcessInfo.processInfo.beginActivity(
+                options: .userInitiatedAllowingIdleSystemSleep, reason: "Zzz: Sleep After timer")
+        }
+        let t = Timer(fire: end, interval: 0, repeats: false) { [weak self] _ in self?.expireIfDue() }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    /// Adds hours to a running timer, or starts one from now.
+    func extend(hours: Int) {
+        let base = endDate.map { max($0, Date()) } ?? Date()
+        start(until: base.addingTimeInterval(TimeInterval(hours * 3600)))
+    }
+
+    /// Timers don't advance while the Mac sleeps, so the end date is also checked on wake
+    /// and on every refresh.
+    func expireIfDue() {
+        guard let end = endDate, end <= Date() else { return }
+        stop()
+        onExpire?()
     }
 
     func stop() {
@@ -39,7 +60,8 @@ final class AwakeController {
         timer?.invalidate()
         timer = nil
         endDate = nil
-        selectedHours = nil
+        if let activity { ProcessInfo.processInfo.endActivity(activity) }
+        activity = nil
     }
 }
 
@@ -369,10 +391,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private static let helperDeclinedKey = "lidHelperDeclined"
     private static let lowBatteryPercent = 10
 
+    // Hours add to a running timer rather than toggle, so a long job can be extended
+    // without starting over. Only Reset turns the timer off.
     private let hourOptions: [(String, Int, String)] = [
-        ("1 Hour", 1, "clock"),
-        ("2 Hours", 2, "clock"),
-        ("4 Hours", 4, "clock"),
+        ("+1 Hour", 1, "clock"),
+        ("+2 Hours", 2, "clock"),
+        ("+4 Hours", 4, "clock"),
         ("Never", 0, "infinity"),
     ]
 
@@ -388,7 +412,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // then, so it warns like lid-closed awake does.
         case .timed: return settings.sleepDisabled ? (temps.isHot ? .alert : .warn) : .none
         case .neverSleep: return temps.isHot ? .alert : .warn
-        case .lidAwake: return temps.isHot || awake.selectedHours == 0 ? .alert : .warn
+        case .lidAwake: return temps.isHot || awake.neverSleeps ? .alert : .warn
         }
     }
 
@@ -493,13 +517,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func selectHours(_ sender: NSMenuItem) {
         let option = hourOptions[sender.tag]
-        // Picking the active option again returns to normal sleep.
-        if awake.selectedHours == option.1 {
-            awake.stop()
-            log("Sleep After cancelled · back to normal sleep")
+        if option.1 == 0 {
+            guard !awake.neverSleeps else { return }
+            awake.start(until: nil)
+            log("Sleep After set to Never")
         } else {
-            awake.start(hours: option.1)
-            log(option.1 == 0 ? "Sleep After set to Never" : "Sleep After set to \(option.0)")
+            awake.extend(hours: option.1)
+            log("Sleep After \(option.0) · sleep after \(shortRemaining(awake.endDate?.timeIntervalSinceNow ?? 0))")
         }
         refresh()
     }
@@ -507,7 +531,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // Reset stays enabled even with nothing to reset, because macOS hides the image of a
     // disabled item and the icon should always show.
     @objc private func resetTimer() {
-        guard awake.selectedHours != nil else { return }
+        guard awake.isActive else { return }
         awake.stop()
         log("Sleep After reset · back to normal sleep")
         refresh()
@@ -710,6 +734,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refresh(readSystem: Bool = false) {
+        awake.expireIfDue()
         if readSystem {
             let old = settings, oldBattery = battery
             settings = PowerSettings.read()
@@ -734,7 +759,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         lidItem.state = settings.sleepDisabled ? .on : .off
         for (i, item) in hourItems.enumerated() {
-            item.state = awake.selectedHours == hourOptions[i].1 ? .on : .off
+            item.state = hourOptions[i].1 == 0 && awake.neverSleeps ? .on : .off
         }
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
         lowBatteryItem.state = sleepAtLowBattery ? .on : .off

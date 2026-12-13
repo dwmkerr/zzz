@@ -131,9 +131,9 @@ def menu(status, detail, icon, ticks, hover=None, title_color="#fff"):
         ("sep", None),
         ("section", "Sleep After"),
         ("item", "Reset"),
-        ("item", "1 Hour"),
-        ("item", "2 Hours"),
-        ("item", "4 Hours"),
+        ("item", "+1 Hour"),
+        ("item", "+2 Hours"),
+        ("item", "+4 Hours"),
         ("item", "Never"),
         ("sep", None),
         ("section", "Settings"),
@@ -183,7 +183,7 @@ def cursor(x, y):
 
 
 def row_y(label):
-    order = ["Reset", "1 Hour", "2 Hours", "4 Hours", "Never"]
+    order = ["Reset", "+1 Hour", "+2 Hours", "+4 Hours", "Never"]
     sleep_after = MENU_Y + 5 + 46 + 11 + 22
     if label == "Stay Awake When Lid Closed":
         # Below the Sleep After rows, a separator and the Settings header.
@@ -204,11 +204,11 @@ FRAMES = [
     (1.4, menu_bar("none") + cursor(560, 150)),
     (0.5, menu_bar("none") + cursor(*at_icon)),
     (1.3, menu_bar("none", pressed=True) + menu("Status: Sleep when idle 10m", DETAIL, normal_icon, DEFAULTS) + cursor(*at_icon)),
-    (0.9, menu_bar("none", pressed=True) + menu("Status: Sleep when idle 10m", DETAIL, normal_icon, DEFAULTS, hover="2 Hours") + cursor(MENU_X + 120, row_y("2 Hours"))),
-    (1.6, menu_bar("timed", "2h") + cursor(MENU_X + 120, row_y("2 Hours"))),
+    (0.9, menu_bar("none", pressed=True) + menu("Status: Sleep when idle 10m", DETAIL, normal_icon, DEFAULTS, hover="+2 Hours") + cursor(MENU_X + 120, row_y("+2 Hours"))),
+    (1.6, menu_bar("timed", "2h") + cursor(MENU_X + 120, row_y("+2 Hours"))),
     (1.0, menu_bar("timed", "1h59") + cursor(*at_icon)),
-    (1.3, menu_bar("timed", "1h59", pressed=True) + menu("Status: Sleep after 1h59m", DETAIL, timed_icon, DEFAULTS | {"2 Hours"}) + cursor(*at_icon)),
-    (0.9, menu_bar("timed", "1h59", pressed=True) + menu("Status: Sleep after 1h59m", DETAIL, timed_icon, DEFAULTS | {"2 Hours"}, hover="Never") + cursor(MENU_X + 120, row_y("Never"))),
+    (1.3, menu_bar("timed", "1h59", pressed=True) + menu("Status: Sleep after 1h59m", DETAIL, timed_icon, DEFAULTS) + cursor(*at_icon)),
+    (0.9, menu_bar("timed", "1h59", pressed=True) + menu("Status: Sleep after 1h59m", DETAIL, timed_icon, DEFAULTS, hover="Never") + cursor(MENU_X + 120, row_y("Never"))),
     (1.6, menu_bar("warn") + cursor(MENU_X + 120, row_y("Never"))),
     (1.2, menu_bar("warn", pressed=True) + menu("Status: Never Sleep", DETAIL, warn_icon, DEFAULTS | {"Never"}) + cursor(*at_icon)),
     (0.9, menu_bar("warn", pressed=True) + menu("Status: Never Sleep", DETAIL, warn_icon, DEFAULTS | {"Never"}, hover="Stay Awake When Lid Closed") + cursor(MENU_X + 150, row_y("Stay Awake When Lid Closed"))),
@@ -241,7 +241,7 @@ def render():
         f'<rect x="{W - 167}" y="12.5" width="1.6" height="4" rx="0.8" fill="#fff" fill-opacity="0.6"/>'
     )
     apps = text(18, 19, "Finder", 13, "#fff", 700) + text(76, 19, "File   Edit   View   Go   Window   Help", 13, "#fff", 400)
-    svg = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" aria-label="Zzz demo: set Sleep After 2 Hours and see the countdown, switch to Never Sleep for a warning, then stay awake with the lid closed for a red alert">
+    svg = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" aria-label="Zzz demo: set Sleep After +2 Hours and see the countdown, switch to Never Sleep for a warning, then stay awake with the lid closed for a red alert">
 <style>text{{white-space:pre}}g[class^=f]{{opacity:0}}{"".join(css)}</style>
 <defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1d2b4f"/><stop offset="1" stop-color="#4a2148"/></linearGradient></defs>
 <rect width="{W}" height="{H}" rx="12" fill="url(#bg)"/>
