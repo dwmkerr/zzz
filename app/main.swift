@@ -9,28 +9,49 @@ final class AwakeController {
     private var systemAssertion: IOPMAssertionID = 0
     private var displayAssertion: IOPMAssertionID = 0
     private var timer: Timer?
+    private var activity: NSObjectProtocol?
     private(set) var endDate: Date?
-    private(set) var selectedHours: Int?  // nil = off, 0 = never sleep
     var onExpire: (() -> Void)?
 
     var isActive: Bool { systemAssertion != 0 }
+    var neverSleeps: Bool { isActive && endDate == nil }
 
-    func start(hours: Int) {
-        stop()
-        let reason = "Zzz: keep awake" as CFString
-        IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
-                                    IOPMAssertionLevel(kIOPMAssertionLevelOn), reason, &systemAssertion)
-        IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
-                                    IOPMAssertionLevel(kIOPMAssertionLevelOn), reason, &displayAssertion)
-        selectedHours = hours
-        if hours > 0 {
-            let duration = TimeInterval(hours * 3600)
-            endDate = Date().addingTimeInterval(duration)
-            timer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
-                self?.stop()
-                self?.onExpire?()
-            }
+    /// Keeps the Mac awake until `until`, or with no end when it's nil.
+    func start(until end: Date?) {
+        if !isActive {
+            let reason = "Zzz: keep awake" as CFString
+            IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
+                                        IOPMAssertionLevel(kIOPMAssertionLevelOn), reason, &systemAssertion)
+            IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+                                        IOPMAssertionLevel(kIOPMAssertionLevelOn), reason, &displayAssertion)
         }
+        timer?.invalidate()
+        timer = nil
+        endDate = end
+        guard let end else { return }
+        // App Nap can hold a timer back for minutes in a windowless app, which would leave
+        // the countdown stuck at 0m. This opts out of App Nap without blocking sleep.
+        if activity == nil {
+            activity = ProcessInfo.processInfo.beginActivity(
+                options: .userInitiatedAllowingIdleSystemSleep, reason: "Zzz: Sleep After timer")
+        }
+        let t = Timer(fire: end, interval: 0, repeats: false) { [weak self] _ in self?.expireIfDue() }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    /// Adds hours to a running timer, or starts one from now.
+    func extend(hours: Int) {
+        let base = endDate.map { max($0, Date()) } ?? Date()
+        start(until: base.addingTimeInterval(TimeInterval(hours * 3600)))
+    }
+
+    /// Timers don't advance while the Mac sleeps, so the end date is also checked on wake
+    /// and on every refresh.
+    func expireIfDue() {
+        guard let end = endDate, end <= Date() else { return }
+        stop()
+        onExpire?()
     }
 
     func stop() {
@@ -39,7 +60,48 @@ final class AwakeController {
         timer?.invalidate()
         timer = nil
         endDate = nil
-        selectedHours = nil
+        if let activity { ProcessInfo.processInfo.endActivity(activity) }
+        activity = nil
+    }
+}
+
+// MARK: - Lid helper (root daemon that runs pmset, approved once in Login Items)
+
+enum LidHelper {
+    static let service = SMAppService.daemon(plistName: "\(HelperID.helper).plist")
+
+    static var isEnabled: Bool { service.status == .enabled }
+    static var needsApproval: Bool { service.status == .requiresApproval }
+
+    /// Registers the helper from a signed build in /Applications. An ad-hoc build's helper
+    /// can't check who calls it, and a build in build/ would leave launchd pointing at a
+    /// bundle that `make clean` deletes. Returns a line for the log when it registers.
+    static func registerIfPossible() -> String? {
+        guard !isEnabled, !needsApproval,
+              codeSigningTeamID() != nil,
+              Bundle.main.bundlePath.hasPrefix("/Applications/")
+        else { return nil }
+        do {
+            try service.register()
+            return "Lid helper registered"
+        } catch {
+            // register() reports approval as an error, but the status says what happened.
+            if needsApproval { return "Lid helper added · waiting for approval in Login Items" }
+            return "Lid helper could not register: \(error.localizedDescription)"
+        }
+    }
+
+    static func setSleepDisabled(_ disabled: Bool) -> Bool {
+        guard isEnabled, let teamID = codeSigningTeamID() else { return false }
+        let connection = NSXPCConnection(machServiceName: HelperID.helper, options: .privileged)
+        connection.remoteObjectInterface = NSXPCInterface(with: LidHelperProtocol.self)
+        connection.setCodeSigningRequirement(HelperID.requirement(identifier: HelperID.helper, teamID: teamID))
+        connection.resume()
+        defer { connection.invalidate() }
+        var ok = false
+        let proxy = connection.synchronousRemoteObjectProxyWithErrorHandler { _ in } as? LidHelperProtocol
+        proxy?.setSleepDisabled(disabled) { ok = $0 }
+        return ok
     }
 }
 
@@ -66,14 +128,17 @@ enum PowerSettings {
         return snap
     }
 
-    /// True when a sudoers rule lets us change the flag without prompting.
+    /// True when the lid helper or a sudoers rule lets us change the flag without prompting.
     static var canSetWithoutPassword: Bool {
-        run("/usr/bin/sudo", ["-n", "/usr/bin/pmset", "-a", "disablesleep", "0"], dryRun: true).status == 0
+        LidHelper.isEnabled
+            || run("/usr/bin/sudo", ["-n", "/usr/bin/pmset", "-a", "disablesleep", "0"], dryRun: true).status == 0
     }
 
     /// `prompt: false` is used when the lid may be closed, where a password dialog would just hang.
     @discardableResult
     static func setSleepDisabled(_ disabled: Bool, prompt: Bool = true) -> Bool {
+        if LidHelper.setSleepDisabled(disabled) { return true }
+        // Without the helper, fall back to a sudoers rule (`make sudoers`), then a password.
         let value = disabled ? "1" : "0"
         if run("/usr/bin/sudo", ["-n", "/usr/bin/pmset", "-a", "disablesleep", value]).status == 0 {
             return true
@@ -322,12 +387,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hourItems: [NSMenuItem] = []
 
     private static let lowBatteryKey = "sleepAtLowBattery"
+    private static let launchAtLoginOfferedKey = "launchAtLoginOffered"
+    private static let helperDeclinedKey = "lidHelperDeclined"
     private static let lowBatteryPercent = 10
 
+    // Hours add to a running timer rather than toggle, so a long job can be extended
+    // without starting over. Only Reset turns the timer off.
     private let hourOptions: [(String, Int, String)] = [
-        ("1 Hour", 1, "clock"),
-        ("2 Hours", 2, "clock"),
-        ("4 Hours", 4, "clock"),
+        ("+1 Hour", 1, "clock"),
+        ("+2 Hours", 2, "clock"),
+        ("+4 Hours", 4, "clock"),
         ("Never", 0, "infinity"),
     ]
 
@@ -343,7 +412,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // then, so it warns like lid-closed awake does.
         case .timed: return settings.sleepDisabled ? (temps.isHot ? .alert : .warn) : .none
         case .neverSleep: return temps.isHot ? .alert : .warn
-        case .lidAwake: return temps.isHot || awake.selectedHours == 0 ? .alert : .warn
+        case .lidAwake: return temps.isHot || awake.neverSleeps ? .alert : .warn
         }
     }
 
@@ -379,8 +448,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.autoenablesItems = false
         menu.addItem(headerItem)
         menu.addItem(.separator())
-        menu.addItem(lidItem)
-        menu.addItem(.separator())
         menu.addItem(sectionHeader("Sleep After"))
         menu.addItem(resetItem)
         for (i, option) in hourOptions.enumerated() {
@@ -393,6 +460,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         menu.addItem(.separator())
         menu.addItem(sectionHeader("Settings"))
+        menu.addItem(lidItem)
         menu.addItem(loginItem)
         menu.addItem(lowBatteryItem)
         menu.addItem(.separator())
@@ -415,6 +483,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refresh(readSystem: true)
         lidClosed = Lid.isClosed()
         log("Zzz started · \(modeDescription) · lid-closed awake \(settings.sleepDisabled ? "on" : "off")")
+        enableLaunchAtLoginOnce()
 
         // pmset, temperature and battery all change outside the app, so poll.
         Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
@@ -448,13 +517,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func selectHours(_ sender: NSMenuItem) {
         let option = hourOptions[sender.tag]
-        // Picking the active option again returns to normal sleep.
-        if awake.selectedHours == option.1 {
-            awake.stop()
-            log("Sleep After cancelled · back to normal sleep")
+        if option.1 == 0 {
+            guard !awake.neverSleeps else { return }
+            awake.start(until: nil)
+            log("Sleep After set to Never")
         } else {
-            awake.start(hours: option.1)
-            log(option.1 == 0 ? "Sleep After set to Never" : "Sleep After set to \(option.0)")
+            awake.extend(hours: option.1)
+            log("Sleep After \(option.0) · sleep after \(shortRemaining(awake.endDate?.timeIntervalSinceNow ?? 0))")
         }
         refresh()
     }
@@ -462,13 +531,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // Reset stays enabled even with nothing to reset, because macOS hides the image of a
     // disabled item and the icon should always show.
     @objc private func resetTimer() {
-        guard awake.selectedHours != nil else { return }
+        guard awake.isActive else { return }
         awake.stop()
         log("Sleep After reset · back to normal sleep")
         refresh()
     }
 
+    /// A menu bar app is only useful if it's running, so the first launch from /Applications
+    /// turns on Launch at Login. It only happens once, so turning it off sticks.
+    private func enableLaunchAtLoginOnce() {
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: Self.launchAtLoginOfferedKey),
+              Bundle.main.bundlePath.hasPrefix("/Applications/")
+        else { return }
+        defaults.set(true, forKey: Self.launchAtLoginOfferedKey)
+        do {
+            try SMAppService.mainApp.register()
+            log("Launch at Login turned on")
+        } catch {
+            log("Launch at Login could not be turned on: \(error.localizedDescription)")
+        }
+        refresh()
+    }
+
+    /// The helper is registered the first time it's needed, so a fresh install doesn't
+    /// raise a Login Items notification for a feature the user may never use. Returns false
+    /// when the user went to approve it, so the change waits until they come back.
+    private func prepareLidHelper() -> Bool {
+        if let message = LidHelper.registerIfPossible() { log(message) }
+        guard LidHelper.needsApproval, !UserDefaults.standard.bool(forKey: Self.helperDeclinedKey) else { return true }
+        let alert = NSAlert()
+        alert.messageText = "Change lid-closed sleep without a password?"
+        alert.informativeText = "Allow Zzz in Login Items & Extensions. You only need to do this once, and timers can then end lid-closed awake while the lid is shut."
+        alert.addButton(withTitle: "Open Settings")
+        alert.addButton(withTitle: "Use Password")
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn {
+            SMAppService.openSystemSettingsLoginItems()
+            log("Opened Login Items to approve the lid helper")
+            return false
+        }
+        UserDefaults.standard.set(true, forKey: Self.helperDeclinedKey)
+        log("Lid helper declined · using the password prompt")
+        return true
+    }
+
     @objc private func toggleLid() {
+        guard prepareLidHelper() else { return }
         let want = !settings.sleepDisabled
         if PowerSettings.setSleepDisabled(want) {
             log("Stay Awake When Lid Closed turned \(want ? "on" : "off")")
@@ -625,6 +734,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refresh(readSystem: Bool = false) {
+        awake.expireIfDue()
         if readSystem {
             let old = settings, oldBattery = battery
             settings = PowerSettings.read()
@@ -649,7 +759,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         lidItem.state = settings.sleepDisabled ? .on : .off
         for (i, item) in hourItems.enumerated() {
-            item.state = awake.selectedHours == hourOptions[i].1 ? .on : .off
+            item.state = hourOptions[i].1 == 0 && awake.neverSleeps ? .on : .off
         }
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
         lowBatteryItem.state = sleepAtLowBattery ? .on : .off
@@ -777,6 +887,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 private extension NSFont {
     var bold: NSFont { NSFontManager.shared.convert(self, toHaveTrait: .boldFontMask) }
+}
+
+// `make uninstall` runs this before deleting the app, so Login Items and launchd don't
+// keep entries for a bundle that no longer exists.
+if CommandLine.arguments.contains("--unregister") {
+    try? LidHelper.service.unregister()
+    try? SMAppService.mainApp.unregister()
+    exit(0)
 }
 
 let app = NSApplication.shared
